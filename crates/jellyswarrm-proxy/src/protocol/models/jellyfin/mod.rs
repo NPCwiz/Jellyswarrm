@@ -78,6 +78,20 @@ pub(crate) struct PublicServerInfo {
     pub(crate) startup_wizard_completed: bool,
 }
 
+/// The anonymous `/Users/Public` view of a user: enough for a login tile, without
+/// a policy (SDK clients treat a present policy's fields as required).
+#[multi_case_struct(pascal, camel)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub(crate) struct PublicUser {
+    pub(crate) name: String,
+    pub(crate) server_id: String,
+    pub(crate) id: String,
+    pub(crate) has_password: bool,
+    pub(crate) has_configured_password: bool,
+    pub(crate) has_configured_easy_password: bool,
+    pub(crate) enable_auto_login: bool,
+}
+
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct CastReceiverApplication {
@@ -188,12 +202,38 @@ pub(crate) struct PlayState {
     pub(crate) playback_order: Option<String>,
 }
 
+/// Jellyfin accepts lists as a JSON array, a comma-separated string
+/// (jellyfin-kodi sends "Audio,Video") or null. Entries are trimmed and
+/// empty ones dropped, whichever form the list arrives in.
+fn list_or_comma_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrString {
+        List(Vec<String>),
+        Text(String),
+    }
+    let entries = match Option::<ListOrString>::deserialize(d)? {
+        None => Vec::new(),
+        Some(ListOrString::List(list)) => list,
+        Some(ListOrString::Text(text)) => text.split(',').map(str::to_owned).collect(),
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|s| {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        })
+        .collect())
+}
+
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub(crate) struct Capabilities {
+    #[serde(deserialize_with = "list_or_comma_string")]
     pub(crate) playable_media_types: Vec<String>,
+    #[serde(deserialize_with = "list_or_comma_string")]
     pub(crate) supported_commands: Vec<String>,
     pub(crate) supports_media_control: bool,
     pub(crate) supports_persistent_identifier: bool,
