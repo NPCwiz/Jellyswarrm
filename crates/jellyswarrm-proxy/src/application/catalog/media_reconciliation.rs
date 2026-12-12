@@ -1,7 +1,8 @@
 //! Reconcile fetched media observations and validated inventory evidence before catalog presentation.
 use crate::application::error::ApplicationError;
+use crate::media::presentation::CatalogItem;
 use crate::protocol::models::enums::BaseItemKind;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::application::media_services::MediaServices;
 use crate::{
@@ -18,9 +19,9 @@ use crate::{
 
 use super::{
     fetch::{fetch_catalog, fetch_show_catalog, FetchMode, FetchedCatalog},
-    finalize_items_response,
     library_resolution::CatalogFetchTarget,
     postprocessing::{FederatedItems, ServerItems},
+    query::CatalogEndpoint,
     request_policy::CatalogRequestPolicy,
 };
 
@@ -121,19 +122,20 @@ async fn get_reconciled_catalog(
     )
     .await;
     let policy = snapshot.materialization_policy(&preprocessed);
+    let build_state = state.clone();
     snapshot
-        .serve(
-            state,
+        .serve(state, async move {
             get_reconciled_catalog_uncached(
-                state,
+                &build_state,
                 preprocessed,
                 catalog_scope_key,
                 targets,
                 skipped_targets,
                 context,
                 policy,
-            ),
-        )
+            )
+            .await
+        })
         .await
 }
 
@@ -214,8 +216,14 @@ async fn get_reconciled_catalog_uncached(
         }
     }
     Ok(super::snapshots::SnapshotResponse {
-        response: finalize_items_response(state, &original_request, items, &policy, response_shape)
-            .await?,
+        response: super::finalize_snapshot_response(
+            state,
+            &original_request,
+            items,
+            &policy,
+            response_shape,
+        )
+        .await?,
         report,
     })
 }
@@ -273,8 +281,7 @@ pub(super) async fn reconcile_fetched_catalog(
         .collect::<Vec<_>>();
     let authoritative_inventory = series_group.is_none() && !policy.inventory_types.is_empty();
     let mut snapshots = Vec::new();
-    let mut tagged_items = Vec::new();
-    let mut catalog_aliases = Vec::new();
+    let mut sources = Vec::new();
     // A cold recursive listing can contain both the parent series and its
     // children. Publish provider-matched parents before deriving child aliases,
     // rather than requiring another request to establish the parent identity.
@@ -367,13 +374,33 @@ pub(super) async fn reconcile_fetched_catalog(
                     })
                     .collect(),
             });
-            catalog_aliases.extend(aliases);
+            sources.push(
+                items
+                    .into_iter()
+                    .zip(aliases.into_iter().map(Some))
+                    .map(|(item, aliases)| {
+                        let server = server.clone();
+                        (TaggedMediaItem { item, server }, aliases)
+                    })
+                    .collect::<std::collections::VecDeque<_>>(),
+            );
+        } else {
+            sources.push(
+                items
+                    .into_iter()
+                    .map(|item| {
+                        let server = server.clone();
+                        (TaggedMediaItem { item, server }, None)
+                    })
+                    .collect(),
+            );
         }
-        tagged_items.extend(items.into_iter().map(|item| TaggedMediaItem {
-            item,
-            server: server.clone(),
-        }));
     }
+    // Alternate between backends, as unreconciled listings do. A sort the
+    // proxy cannot apply keeps this order, and a row cut to `Limit` must not
+    // be filled from the first backend alone. Aliases stay paired by index.
+    let (tagged_items, item_aliases): (Vec<_>, Vec<_>) = round_robin(sources).into_iter().unzip();
+    let catalog_aliases = item_aliases.into_iter().flatten().collect::<Vec<_>>();
 
     let mut items = if let ReconciliationMode::Enabled { generation } = reconciliation_generation {
         let plan = MediaDedupPlan::with_aliases(tagged_items, catalog_aliases);
@@ -416,7 +443,76 @@ pub(super) async fn reconcile_fetched_catalog(
             }
         }
     }
+    if policy.endpoint() == CatalogEndpoint::NextUp && deduplicate_media {
+        items =
+            FederatedItems::from_merged_items(keep_furthest_episode_per_series(items.into_items()));
+    }
     Ok(items)
+}
+
+fn round_robin<T>(mut sources: Vec<std::collections::VecDeque<T>>) -> Vec<T> {
+    let mut items = Vec::with_capacity(sources.iter().map(|source| source.len()).sum());
+    while sources.iter().any(|source| !source.is_empty()) {
+        for source in &mut sources {
+            items.extend(source.pop_front());
+        }
+    }
+    items
+}
+
+/// Each backend computes Next Up from its own watch history, so a show
+/// watched mostly on one server can surface a stale, earlier episode from
+/// another. Once two entries are known to belong to the same matched show
+/// (both carry its aggregate series ID), keep only the furthest episode, at the
+/// rank of the show's first appearance. Entries whose series is not matched
+/// across servers keep their own server-local series ID and are never hidden.
+fn keep_furthest_episode_per_series(items: Vec<CatalogItem>) -> Vec<CatalogItem> {
+    let rank = |item: &CatalogItem| {
+        let number = |key: &str| {
+            item.extra
+                .iter()
+                .find(|(field, _)| field.eq_ignore_ascii_case(key))
+                .and_then(|(_, value)| value.as_i64())
+        };
+        // Specials (season 0) never outrank regular progress. Entries without
+        // both numbers cannot be compared, so they stay visible.
+        match (number("ParentIndexNumber"), number("IndexNumber")) {
+            (Some(season), Some(episode)) => Some((season != 0, season, episode)),
+            _ => None,
+        }
+    };
+    let mut slots: Vec<CatalogItem> = Vec::with_capacity(items.len());
+    let mut series_slots = HashMap::<String, usize>::new();
+    for item in items {
+        let series = (item.item_type == BaseItemKind::Episode)
+            .then(|| item.series_id.clone())
+            .flatten();
+        let Some(series) = series else {
+            slots.push(item);
+            continue;
+        };
+        // Keep unnumbered entries visible without making them the comparison
+        // slot for this show's numbered progress.
+        if rank(&item).is_none() {
+            slots.push(item);
+            continue;
+        }
+        if let Some(&slot) = series_slots.get(&series) {
+            let current = &slots[slot];
+            match (rank(current), rank(&item)) {
+                (Some(current), Some(candidate)) => {
+                    if candidate > current {
+                        slots[slot] = item;
+                    }
+                }
+                _ => slots.push(item),
+            }
+            continue;
+        }
+        series_slots.insert(series, slots.len());
+        slots.push(item);
+    }
+    slots
 }
 
 /// Federates `/Shows/{aggregateId}/Seasons|Episodes` across the member
@@ -461,6 +557,77 @@ mod tests {
     use crate::{
         media::storage::MediaStorageService, persistence::MIGRATOR, servers::storage::Server,
     };
+
+    fn next_up_episode(id: &str, series: &str, season: i64, episode: i64) -> CatalogItem {
+        serde_json::from_value::<crate::protocol::models::MediaItem>(serde_json::json!({
+            "Id": id, "Type": "Episode", "SeriesId": series,
+            "ParentIndexNumber": season, "IndexNumber": episode
+        }))
+        .unwrap()
+        .into()
+    }
+
+    fn ids(items: &[CatalogItem]) -> Vec<&str> {
+        items.iter().map(|item| item.id.as_str()).collect()
+    }
+
+    #[test]
+    fn next_up_keeps_the_furthest_episode_of_a_matched_show_at_its_first_rank() {
+        let items = vec![
+            next_up_episode("a-show-s1e3", "show", 1, 3),
+            next_up_episode("a-other", "other-a", 2, 1),
+            next_up_episode("b-show-s2e1", "show", 2, 1),
+            next_up_episode("b-other", "other-b", 1, 1),
+        ];
+        assert_eq!(
+            ids(&keep_furthest_episode_per_series(items)),
+            vec!["b-show-s2e1", "a-other", "b-other"]
+        );
+    }
+
+    #[test]
+    fn next_up_never_hides_unnumbered_or_special_progress_ahead_of_regular_episodes() {
+        let unnumbered: CatalogItem =
+            serde_json::from_value::<crate::protocol::models::MediaItem>(serde_json::json!({
+                "Id": "unnumbered", "Type": "Episode", "SeriesId": "show"
+            }))
+            .unwrap()
+            .into();
+        let items = vec![
+            next_up_episode("regular", "show", 1, 5),
+            next_up_episode("special", "show", 0, 9),
+            unnumbered,
+        ];
+        assert_eq!(
+            ids(&keep_furthest_episode_per_series(items)),
+            vec!["regular", "unnumbered"]
+        );
+    }
+
+    #[test]
+    fn next_up_unnumbered_entries_do_not_block_numbered_progress() {
+        for missing_field in ["ParentIndexNumber", "IndexNumber"] {
+            for position in 0..=2 {
+                let mut unnumbered = next_up_episode("unnumbered", "show", 1, 1);
+                unnumbered.extra.remove(missing_field);
+                let mut items = vec![
+                    next_up_episode("earlier", "show", 1, 3),
+                    next_up_episode("furthest", "show", 2, 1),
+                ];
+                items.insert(position, unnumbered);
+                let expected = if position == 0 {
+                    vec!["unnumbered", "furthest"]
+                } else {
+                    vec!["furthest", "unnumbered"]
+                };
+                assert_eq!(
+                    ids(&keep_furthest_episode_per_series(items)),
+                    expected,
+                    "missing {missing_field}, position {position}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn partial_inventories_retain_sightings_until_a_full_inventory_removes_them() {
