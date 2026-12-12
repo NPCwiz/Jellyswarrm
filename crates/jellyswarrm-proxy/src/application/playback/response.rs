@@ -314,9 +314,6 @@ mod tests {
             "ParentThumbItemId": "cccccccccccccccccccccccccccccccc",
             "ParentThumbImageTag": "dddddddddddddddddddddddddddddddd",
             "SeriesPrimaryImageTag": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            "ParentPrimaryImageItemId": "21212121212121212121212121212121",
-            "ParentPrimaryImageTag": "24242424242424242424242424242424",
-            "ParentArtItemId": "25252525252525252525252525252525",
             "CanDelete": true,
             "CanDownload": true,
             "ImageTags": {
@@ -390,6 +387,7 @@ mod tests {
                 }
             ]
         });
+        media_item["ParentArtItemId"] = json!(original_parent_primary_id);
         // Added outside `json!`: the literal above is already at the macro's recursion limit.
         media_item["ParentPrimaryImageItemId"] = json!(original_parent_primary_id);
         media_item["ParentPrimaryImageTag"] = json!(original_parent_primary_tag);
